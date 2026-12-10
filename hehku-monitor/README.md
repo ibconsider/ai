@@ -78,4 +78,5 @@ Repo → **Settings → Secrets and variables → Actions**，新增：
 
 - GitHub `schedule` 常會延遲數分鐘～數小時。  
 - 用電資料有時隔日才完整；若早上抓不到，可稍晚手動 `workflow_dispatch`。  
-- 帳密與 SMTP 密碼**不要**寫進程式碼或 commit `.env`。
+- 帳密與 SMTP 密碼**不要**寫進程式碼或 commit `.env`。  
+- GitHub Actions 機房 IP 無法下載 `idm.akamon.cloud` 的 Amplify 設定（會 406），程式會 **mock 設定 + Cognito SRP API 登入** 再進用電頁；這與你在家用瀏覽器登入成功不衝突。
