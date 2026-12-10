@@ -3,10 +3,10 @@
   "tripType": "one_way",
   "cabin": "Economy",
   "adults": 1,
-  "notes": "Outbound to Taiwan already booked; watch return legs TPE→HEL / TPE→IST.",
+  "notes": "Outbound to Taiwan already booked; watch return legs TPE→HEL / TPE→IST. When TPE→IST hits, also price IST→HEL within 20h of estimated IST arrival.",
   "dateRange": {
     "start": "2027-01-10",
-    "end": "2027-02-15"
+    "end": "2027-02-16"
   },
   "routes": [
     {
@@ -33,7 +33,21 @@
         { "market": "tr", "currency": "try", "locale": "tr", "label": "土耳其站 (TRY)" },
         { "market": "tw", "currency": "twd", "locale": "zh", "label": "台灣站 (TWD)" },
         { "market": "us", "currency": "usd", "locale": "en", "label": "美國站 (USD)" }
-      ]
+      ],
+      "onHitConnection": {
+        "origin": "IST",
+        "destination": "HEL",
+        "label": "銜接｜伊斯坦堡 → 芬蘭",
+        "withinHoursAfterArrival": 20,
+        "defaultDurationMinutes": 900,
+        "assumeDepartUtcHour": 14,
+        "allowTransfers": true,
+        "markets": [
+          { "market": "tr", "currency": "try", "locale": "tr", "label": "土耳其站 (TRY)" },
+          { "market": "fi", "currency": "eur", "locale": "fi", "label": "芬蘭站 (EUR)" },
+          { "market": "us", "currency": "usd", "locale": "en", "label": "美國站 (USD)" }
+        ]
+      }
     }
   ],
   "alert": {

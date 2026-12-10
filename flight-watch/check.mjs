@@ -3,10 +3,15 @@ import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadRatesToTwd, toTwd } from "./lib/fx.mjs";
-import { searchRouteMarket } from "./lib/travelpayouts.mjs";
+import { searchRouteMarket, searchRouteOnDates } from "./lib/travelpayouts.mjs";
 import { buildVerifyLinks } from "./lib/links.mjs";
 import { createOrUpdateAlertIssue, ensureLabel } from "./lib/github.mjs";
 import { notifyAllChannels } from "./lib/notify-all.mjs";
+import {
+  connectionCandidateDates,
+  estimateArrivalUtc,
+  rankConnections,
+} from "./lib/connection.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(readFileSync(join(__dirname, "config.json"), "utf8"));
@@ -63,7 +68,16 @@ function formatBelowDateLine(route, o) {
   return `- **${o.departDate}**｜${o.price.toLocaleString()} ${o.currency} ≈ **${o.priceTwd.toLocaleString()} TWD**｜${xfer}｜[Google Flights](${links.googleFlights}) · [備用連結](${links.googleFlightsFallback}) · [Aviasales](${links.aviasales})`;
 }
 
-function buildIssueBody(route, best, marketCfg, belowDates) {
+function formatConnectionLine(connRoute, o) {
+  const links = buildVerifyLinks(connRoute, o, {
+    locale: marketCfgOf(o).locale || "en",
+    currency: o.currency,
+  });
+  const xfer = o.transfers === 0 ? "直飛" : `${o.transfers} 次轉機`;
+  return `- 接 ${o.inboundDepartDate} 抵 IST 後｜**${o.departDate}** IST→HEL｜${o.price.toLocaleString()} ${o.currency} ≈ **${o.priceTwd.toLocaleString()} TWD**｜${xfer}｜合計約 **${o.combinedTwd.toLocaleString()} TWD**｜[Google Flights](${links.googleFlights})`;
+}
+
+function buildIssueBody(route, best, marketCfg, belowDates, connections = []) {
   const links = buildVerifyLinks(route, best, marketCfg);
   const status = belowDates.length ? "✅ 已低於門檻" : "ℹ️ 尚未達標（摘要）";
   const lines = [
@@ -92,6 +106,24 @@ function buildIssueBody(route, best, marketCfg, belowDates) {
     for (const o of belowDates) lines.push(formatBelowDateLine(route, o));
   }
 
+  if (connections.length) {
+    const conn = route.onHitConnection;
+    lines.push(
+      "",
+      `### 銜接 ${conn.origin}→${conn.destination}（預估抵達後 ${conn.withinHoursAfterArrival} 小時內最低價）`,
+      "",
+      "_抵達時刻由航段時長估算（快取常無精確起飛鐘點），請用連結人工確認是否真能銜接。_",
+      ""
+    );
+    const connRoute = {
+      origin: conn.origin,
+      destination: conn.destination,
+    };
+    for (const o of connections.slice(0, 8)) {
+      lines.push(formatConnectionLine(connRoute, o));
+    }
+  }
+
   lines.push(
     "",
     "### 最低價快速核價連結",
@@ -106,6 +138,89 @@ function buildIssueBody(route, best, marketCfg, belowDates) {
   );
 
   return lines.join("\n");
+}
+
+async function findConnectionsForHits(route, belowOffers, rates) {
+  const conn = route.onHitConnection;
+  if (!conn || !belowOffers?.length) return [];
+
+  const connRoute = {
+    origin: conn.origin,
+    destination: conn.destination,
+    allowTransfers: conn.allowTransfers !== false,
+  };
+  const opts = {
+    withinHoursAfterArrival: conn.withinHoursAfterArrival || 20,
+    defaultDurationMinutes: conn.defaultDurationMinutes || 900,
+    assumeDepartUtcHour: conn.assumeDepartUtcHour ?? 14,
+  };
+
+  // Collect candidate calendar dates across all under-threshold inbound legs.
+  const dateSet = new Set();
+  for (const inbound of belowOffers) {
+    const { arrivalUtc } = estimateArrivalUtc(inbound, opts);
+    for (const d of connectionCandidateDates(
+      arrivalUtc,
+      opts.withinHoursAfterArrival
+    )) {
+      dateSet.add(d);
+    }
+  }
+
+  const raw = [];
+  if (dryRun) {
+    for (const d of [...dateSet].slice(0, 3)) {
+      raw.push({
+        source: "dry-run",
+        market: "fi",
+        currency: "EUR",
+        departDate: d,
+        price: 120,
+        transfers: 0,
+        durationMinutes: 240,
+        airline: "AY",
+        flightNumber: null,
+        expiresAt: null,
+        gate: null,
+        _marketCfg: conn.markets?.[0] || {
+          market: "fi",
+          currency: "eur",
+          locale: "fi",
+        },
+      });
+    }
+  } else {
+    for (const marketCfg of conn.markets || []) {
+      try {
+        const offers = await searchRouteOnDates(
+          connRoute,
+          marketCfg,
+          [...dateSet]
+        );
+        for (const o of offers) raw.push({ ...o, _marketCfg: marketCfg });
+      } catch (err) {
+        console.error("[connection]", connRoute.origin, connRoute.destination, err);
+      }
+    }
+  }
+
+  const allRanked = [];
+  for (const inbound of belowOffers) {
+    const ranked = rankConnections(inbound, raw, rates, toTwd, opts);
+    if (ranked[0]) allRanked.push(ranked[0]);
+    // Also keep a couple alternates for the cheapest inbound.
+  }
+  allRanked.sort((a, b) => a.combinedTwd - b.combinedTwd || a.priceTwd - b.priceTwd);
+  // Dedupe by inbound date + connection date + price
+  const seen = new Set();
+  const unique = [];
+  for (const o of allRanked) {
+    const key = `${o.inboundDepartDate}|${o.departDate}|${o.priceTwd}|${o.market}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(o);
+  }
+  return unique;
 }
 
 async function checkRoute(route, rates) {
@@ -158,6 +273,9 @@ async function checkRoute(route, rates) {
     ? belowThresholdByDate(ranked, route.thresholdTwd)
     : [];
   const below = belowOffers.length > 0;
+  const connections = below
+    ? await findConnectionsForHits(route, belowOffers, rates)
+    : [];
 
   return {
     routeId: route.id,
@@ -178,6 +296,21 @@ async function checkRoute(route, rates) {
       market: o.market,
       source: o.source,
     })),
+    connections: connections.map((o) => ({
+      departDate: o.departDate,
+      price: o.price,
+      currency: o.currency,
+      priceTwd: o.priceTwd,
+      transfers: o.transfers,
+      market: o.market,
+      source: o.source,
+      inboundDepartDate: o.inboundDepartDate,
+      inboundPriceTwd: o.inboundPriceTwd,
+      combinedTwd: o.combinedTwd,
+      estimatedArrivalUtc: o.estimatedArrivalUtc,
+      layoverWindowHours: o.layoverWindowHours,
+    })),
+    connectionOffers: connections,
     errors,
   };
 }
@@ -232,6 +365,16 @@ async function main() {
       );
     }
     for (const line of r.top.map(formatOfferLine)) console.log(line);
+    if (r.connections?.length) {
+      console.log(
+        `銜接 IST→HEL（抵達後 ${r.connections[0].layoverWindowHours}h 內）最低：`
+      );
+      for (const c of r.connections.slice(0, 5)) {
+        console.log(
+          `  - 接 ${c.inboundDepartDate}｜${c.departDate}｜${c.price} ${c.currency} ≈ ${c.priceTwd} TWD｜合計 ${c.combinedTwd} TWD`
+        );
+      }
+    }
     console.log("");
   }
 
@@ -268,7 +411,8 @@ async function main() {
           currency: r.best.currency,
           market: r.best.market,
         },
-        r.belowOffers
+        r.belowOffers,
+        r.belowThreshold ? r.connectionOffers || [] : []
       );
       const result = await createOrUpdateAlertIssue({
         title,
@@ -288,6 +432,12 @@ async function main() {
         .join("、");
       const xfer =
         r.best.transfers === 0 ? "直飛" : `${r.best.transfers} 次轉機`;
+      const bestConn = r.connections?.[0];
+      const connLine = bestConn
+        ? `銜接 IST→HEL ${bestConn.departDate} ≈ ${bestConn.priceTwd.toLocaleString()} TWD（抵 IST 後 ${bestConn.layoverWindowHours}h 內｜合計 ≈ ${bestConn.combinedTwd.toLocaleString()} TWD）`
+        : route.onHitConnection && r.belowThreshold
+          ? `銜接 IST→HEL：快取暫無符合抵達後 ${route.onHitConnection.withinHoursAfterArrival}h 的班次`
+          : null;
       const push = await notifyAllChannels({
         title: r.belowThreshold
           ? `✈️ 機票達標 ${r.best.priceTwd.toLocaleString()} TWD`
@@ -300,6 +450,7 @@ async function main() {
           r.belowThreshold && dateList
             ? `達標日期 ${r.belowDates.length} 天：${dateList}`
             : `尚未達標，但仍在門檻 ×${nearMissRatio} 內`,
+          connLine,
           `區間 ${config.dateRange.start}→${config.dateRange.end}`,
           `立刻打開連結確認／下訂（快取價會過期）`,
           links.googleFlights,
