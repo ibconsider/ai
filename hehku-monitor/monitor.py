@@ -5,16 +5,19 @@ Oma Hehku 空屋用電監控
 每天自動登入 https://oma.hehkuenergia.fi/ ，抓取「昨天」每小時（或 15 分鐘）
 用電量，超過 KWH_THRESHOLD 時透過 Gmail SMTP 發送警報。
 
-實測觀察（2026-03，供除錯對照）：
+實測觀察（供除錯對照）：
 - 登入頁：/login（AWS Cognito / Amplify，欄位 name=username / password）
 - 用電頁：/reporting（選單文案常為「Sähkö」／報表）
 - 資料 API：POST /api/graphql ，查詢 energy_usage_GetConsumptionData
   → consumption.sumTimeSeries[].sumValues[{start, stop, value, ...}]
+- GitHub Actions 等機房 IP 無法下載 idm.akamon.cloud Amplify 設定（HTTP 406），
+  導致瀏覽器登入永遠打不到 Cognito；本程式會 mock 該設定，並優先用 Cognito SRP API 取 token。
 - 若登入或選擇器失敗，會儲存 error_screenshot.png
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -30,7 +33,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from playwright.sync_api import Page, Response, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Page, Response, Route, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 # ---------------------------------------------------------------------------
@@ -44,6 +47,24 @@ BASE_URL = "https://oma.hehkuenergia.fi"
 LOGIN_URL = f"{BASE_URL}/login"
 # TODO: 請依實際網頁結構微調此路由（選單常見為 Sähkö → /reporting）
 CONSUMPTION_URL = f"{BASE_URL}/reporting"
+
+# 公開前端（oma.hehkuenergia.fi）內嵌的 Cognito 參數；非 secret
+COGNITO_USER_POOL_ID = "eu-west-1_tvBS3kXQB"
+COGNITO_CLIENT_ID = "4a53c3225p5eq3rpr2q9r9tdhf"
+COGNITO_REGION = "eu-west-1"
+COGNITO_DOMAIN = "hehkuenergia-production.auth.eu-west-1.amazoncognito.com"
+AMPLIFY_ORG = "hehku"
+
+# 機房 IP 抓不到 idm.akamon.cloud 時，用與前端相同的欄位 mock Amplify Auth 設定
+AMPLIFY_AUTH_MOCK = {
+    "userPoolId": COGNITO_USER_POOL_ID,
+    "clientId": COGNITO_CLIENT_ID,
+    "domain": COGNITO_DOMAIN,
+    "scope": "openid email phone profile aws.cognito.signin.user.admin",
+    "redirectSignIn": f"{BASE_URL}/,{BASE_URL}/login,{LOGIN_URL}",
+    "redirectSignOut": f"{BASE_URL}/,{BASE_URL}/login,{LOGIN_URL}",
+    "responseType": "code",
+}
 
 ERROR_SCREENSHOT = Path(__file__).resolve().parent / "error_screenshot.png"
 
@@ -236,6 +257,100 @@ def is_interesting_api_response(response: Response) -> bool:
 # ---------------------------------------------------------------------------
 # Playwright：登入與抓取
 # ---------------------------------------------------------------------------
+
+def _jwt_payload(token: str) -> dict[str, Any]:
+    part = token.split(".")[1]
+    part += "=" * (-len(part) % 4)
+    return json.loads(base64.urlsafe_b64decode(part.encode("utf-8")))
+
+
+def cognito_authenticate(username: str, password: str) -> dict[str, str]:
+    """
+    用 Cognito SRP 直接登入（不依賴瀏覽器／Amplify 設定下載）。
+    USER_PASSWORD_AUTH 未對此 client 開放，必須走 SRP（pycognito）。
+    """
+    try:
+        from pycognito import Cognito
+    except ImportError as exc:  # pragma: no cover
+        raise SystemExit("缺少 pycognito，請 pip install -r requirements.txt") from exc
+
+    log.info("以 Cognito SRP API 登入（略過瀏覽器 Amplify 設定）…")
+    user = Cognito(
+        COGNITO_USER_POOL_ID,
+        COGNITO_CLIENT_ID,
+        username=username,
+        user_pool_region=COGNITO_REGION,
+    )
+    try:
+        user.authenticate(password=password)
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"Cognito 登入失敗：{exc}") from exc
+
+    id_token = user.id_token
+    access_token = user.access_token
+    refresh_token = user.refresh_token
+    if not id_token or not access_token:
+        raise SystemExit("Cognito 登入成功但未取得 token")
+
+    payload = _jwt_payload(id_token)
+    auth_username = (
+        str(payload.get("cognito:username") or payload.get("sub") or username)
+    )
+    log.info("Cognito 登入成功（token ok）")
+    return {
+        "id_token": id_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token or "",
+        "auth_username": auth_username,
+        "email": str(payload.get("email") or username),
+    }
+
+
+def install_amplify_config_mock(page: Page) -> None:
+    """GitHub Actions 等環境對 idm.akamon.cloud 回 406；改由本機回傳設定。"""
+
+    def handle(route: Route) -> None:
+        log.info("Mock Amplify 設定：%s", route.request.url)
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"auth": AMPLIFY_AUTH_MOCK, "organisation": AMPLIFY_ORG}),
+        )
+
+    page.route("**/amplify/*.json", handle)
+    page.route("**/idm.akamon.cloud/**", handle)
+
+
+def inject_cognito_session(context, tokens: dict[str, str]) -> None:
+    """把 Cognito token 寫入 localStorage，讓 Amplify 視為已登入。"""
+    client_id = COGNITO_CLIENT_ID
+    auth_username = tokens["auth_username"]
+    email = tokens.get("email") or auth_username
+    # Amplify / Cognito 可能用 email 或 UUID 當 LastAuthUser，兩邊都寫
+    usernames = list(dict.fromkeys([auth_username, email]))
+
+    script = f"""
+    (() => {{
+      const clientId = {json.dumps(client_id)};
+      const usernames = {json.dumps(usernames)};
+      const idToken = {json.dumps(tokens["id_token"])};
+      const accessToken = {json.dumps(tokens["access_token"])};
+      const refreshToken = {json.dumps(tokens["refresh_token"])};
+      const prefix = `CognitoIdentityServiceProvider.${{clientId}}`;
+      const primary = usernames[0];
+      localStorage.setItem(`${{prefix}}.LastAuthUser`, primary);
+      for (const u of usernames) {{
+        localStorage.setItem(`${{prefix}}.${{u}}.idToken`, idToken);
+        localStorage.setItem(`${{prefix}}.${{u}}.accessToken`, accessToken);
+        if (refreshToken) {{
+          localStorage.setItem(`${{prefix}}.${{u}}.refreshToken`, refreshToken);
+        }}
+        localStorage.setItem(`${{prefix}}.${{u}}.clockDrift`, "0");
+      }}
+    }})();
+    """
+    context.add_init_script(script)
+
 
 def save_error_screenshot(page: Page | None, reason: str) -> None:
     log.error("錯誤：%s → 儲存截圖 %s", reason, ERROR_SCREENSHOT)
@@ -463,6 +578,9 @@ def fetch_yesterday_consumption(
     target_day = yesterday_helsinki()
     log.info("目標日期（Europe/Helsinki 昨天）：%s", target_day.isoformat())
 
+    # 先在 Python 端走 Cognito SRP（不依賴被擋的 Amplify JSON）
+    tokens = cognito_authenticate(username, password)
+
     captured: list[Any] = []
 
     def on_response(response: Response) -> None:
@@ -502,16 +620,28 @@ def fetch_yesterday_consumption(
             timezone_id="Europe/Helsinki",
             viewport={"width": 1440, "height": 900},
         )
+        inject_cognito_session(context, tokens)
         page = context.new_page()
+        install_amplify_config_mock(page)
         page.on("response", on_response)
 
         try:
-            login(page, username, password)
-
+            # 帶著 token 直接進用電頁；若仍被踢回 /login 再走表單
             log.info("前往用電頁：%s", CONSUMPTION_URL)
             # TODO: 請依實際網頁結構微調此路由
-            page.goto(CONSUMPTION_URL, wait_until="networkidle", timeout=90_000)
-            # 給 GraphQL 一點時間載入時序
+            page.goto(CONSUMPTION_URL, wait_until="domcontentloaded", timeout=90_000)
+            page.wait_for_timeout(3_000)
+
+            if "/login" in page.url.lower():
+                log.warning("Session 注入後仍在登入頁，改走表單登入…")
+                login(page, username, password)
+                page.goto(CONSUMPTION_URL, wait_until="domcontentloaded", timeout=90_000)
+
+            try:
+                page.wait_for_load_state("networkidle", timeout=60_000)
+            except PlaywrightTimeoutError:
+                log.warning("networkidle 超時，繼續嘗試解析已攔截資料")
+
             page.wait_for_timeout(5_000)
 
             # 嘗試切到「昨天」／日視圖以觸發正確查詢
@@ -540,8 +670,9 @@ def fetch_yesterday_consumption(
             if not readings:
                 save_error_screenshot(page, "無法取得昨日用電資料")
                 raise SystemExit(
-                    "抓取失敗：請用本機 headed 模式對照 Network 中的 "
-                    "/api/graphql（energy_usage_GetConsumptionData）更新解析邏輯"
+                    "抓取失敗：Cognito 已登入，但未攔到用電 GraphQL。"
+                    "請用本機 headed 模式對照 /api/graphql"
+                    "（energy_usage_GetConsumptionData）更新解析邏輯"
                 )
 
             log.info("取得 %d 筆時段資料", len(readings))
