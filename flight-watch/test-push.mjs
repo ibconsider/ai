@@ -3,8 +3,11 @@ import { notifyAllChannels } from "./lib/notify-all.mjs";
 
 const result = await notifyAllChannels({
   title: "✈️ 機票監控測試推播",
-  message:
-    "若 iPhone 靜音鍵開著仍聽到聲音，代表 Critical／Pushover 設定成功。Discord 在靜音模式下通常不會響（和 Cursor 完成音不同）。",
+  message: [
+    "這是手動「只測推播」模式，沒有查機票。",
+    "請看 Discord（不是 Gmail）。要查價請再跑一次，並關掉 test_push。",
+    "若 iPhone 靜音鍵開著仍聽到聲音，代表 Critical／Pushover／ntfy 設定成功；Discord 在靜音下通常不響。",
+  ].join("\n"),
   clickUrl: "https://github.com/ibconsider/ai/issues?q=label%3Aflight-alert",
   priority: "urgent",
 });

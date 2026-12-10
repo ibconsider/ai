@@ -10,8 +10,8 @@
 
 允許多次轉機。各市場原幣報價換算成台幣後取最低。達標時會：
 
-1. **手機推播（Telegram / ntfy / Discord）** ← 必做，email 沒聲音
-2. 開／更新 GitHub Issue（`flight-alert`，僅備份）
+1. 開／更新 GitHub Issue（主旨含 **機票達標**）→ **郵件 → iOS 捷徑播聲音**（主路徑，見 [NOTIFY.md](./NOTIFY.md)）
+2. Discord／ntfy 等為可選；預設略過 Discord
 
 排程：**約每 2 小時一次**。GitHub 排程常會晚跑，所以更要靠 App 推播，不能靠 email。
 

@@ -54,7 +54,9 @@
     "cooldownHours": 24,
     "nearMissRatio": 1.2,
     "statusDigestHours": 48,
+    "statusDigestGithub": false,
     "githubIssueLabels": ["flight-alert"],
-    "titlePrefix": "✈️ 機票達標"
+    "titlePrefix": "✈️ 機票達標",
+    "notes": "Phone sound = GitHub Issue email → iOS Shortcuts (subject contains 機票達標). Discord optional; set ALERT_SKIP_DISCORD=true in workflow to silence it."
   }
 }
