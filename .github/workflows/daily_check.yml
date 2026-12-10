@@ -1,0 +1,79 @@
+name: Hehku daily electricity check
+
+on:
+  schedule:
+    # 每天芬蘭時間約 08:30（冬季 EET = UTC+2 → 06:30 UTC）
+    # 夏令時 EEST = UTC+3 時實際為 09:30 芬蘭時間；GitHub cron 僅支援 UTC
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+    inputs:
+      always_notify:
+        description: "即使無異常也寄送摘要信（測試用）"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "hehku-monitor/**"
+      - ".github/workflows/daily_check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hehku-monitor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check
+        run: python -m py_compile monitor.py
+
+  check:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hehku-monitor
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: hehku-monitor/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
+
+      - name: Run Hehku monitor
+        env:
+          HEHKU_USERNAME: ${{ secrets.HEHKU_USERNAME }}
+          HEHKU_PASSWORD: ${{ secrets.HEHKU_PASSWORD }}
+          KWH_THRESHOLD: ${{ secrets.KWH_THRESHOLD }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          ALWAYS_NOTIFY: ${{ inputs.always_notify == true && 'true' || secrets.ALWAYS_NOTIFY }}
+        run: python monitor.py
+
+      - name: Upload error screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hehku-error-screenshot
+          path: hehku-monitor/error_screenshot.png
+          if-no-files-found: ignore
+          retention-days: 14
