@@ -10,7 +10,11 @@ on:
       always_notify:
         description: "即使無異常也寄送摘要信（測試用）"
         type: boolean
-        default: false
+        default: true
+      report_since:
+        description: "分析起始日 YYYY-MM-DD（空白＝只抓昨天）。例：2026-12-03"
+        type: string
+        default: "2026-12-03"
   pull_request:
     paths:
       - "hehku-monitor/**"
@@ -66,8 +70,18 @@ jobs:
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
-          ALWAYS_NOTIFY: ${{ inputs.always_notify == true && 'true' || secrets.ALWAYS_NOTIFY }}
+          ALWAYS_NOTIFY: ${{ github.event_name == 'workflow_dispatch' && (inputs.always_notify == true && 'true' || 'false') || (secrets.ALWAYS_NOTIFY) }}
+          REPORT_SINCE: ${{ github.event_name == 'workflow_dispatch' && inputs.report_since || '' }}
         run: python monitor.py
+
+      - name: Upload consumption report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hehku-consumption-report
+          path: hehku-monitor/out/report.json
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Upload error screenshot
         if: failure()

@@ -209,39 +209,366 @@ def _walk_sum_values(node: Any, out: list[dict[str, Any]], unit_hint: str | None
             _walk_sum_values(item, out, unit_hint)
 
 
-def readings_from_payload(payload: Any, target_day: date) -> list[HourlyReading]:
-    """從攔截到的 JSON 抽出目標日的讀數。"""
+def readings_from_payload(
+    payload: Any,
+    start_day: date,
+    end_day: date | None = None,
+) -> list[HourlyReading]:
+    """從 JSON 抽出 [start_day, end_day]（含）區間讀數。end_day 預設=start_day。"""
+    if end_day is None:
+        end_day = start_day
     buckets: list[dict[str, Any]] = []
     _walk_sum_values(payload, buckets)
 
-    day_prefix = target_day.isoformat()
     readings: list[HourlyReading] = []
     seen: set[str] = set()
 
     for item in buckets:
         start = item.get("start") or item.get("startTime") or item.get("timestamp")
         ts = to_local_timestamp(start)  # type: ignore[arg-type]
-        if not ts or not ts.startswith(day_prefix):
+        if not ts:
+            continue
+        try:
+            day = date.fromisoformat(ts[:10])
+        except ValueError:
+            continue
+        if day < start_day or day > end_day:
             continue
         kwh = normalize_kwh(item.get("value"), item.get("_unit") or item.get("unit"))
         if kwh is None:
             continue
-        # 對齊到小時字串（若已是 HH:MM 則保留；分析時仍可比對）
         key = ts
         if key in seen:
             continue
         seen.add(key)
-        # 對外統一用 HH:00 若為整點；15 分資料保留實際分鐘
         display = ts if len(ts) >= 16 else f"{ts}:00"
-        if display.endswith(":00") or re.search(r":\d{2}$", display):
-            readings.append(HourlyReading(timestamp=display, kwh=round(kwh, 4)))
-        else:
-            readings.append(
-                HourlyReading(timestamp=f"{display}:00", kwh=round(kwh, 4))
-            )
+        if not re.search(r":\d{2}$", display):
+            display = f"{display}:00"
+        readings.append(HourlyReading(timestamp=display, kwh=round(kwh, 4)))
 
     readings.sort(key=lambda r: r.timestamp)
     return readings
+
+
+# ---------------------------------------------------------------------------
+# GraphQL API（Cognito token 直打，不依賴 Playwright 攔截）
+# ---------------------------------------------------------------------------
+
+GRAPHQL_URL = f"{BASE_URL}/api/graphql"
+
+QUERY_CUSTOMERSHIPS = """
+query Monitor_Customerships {
+  endUser {
+    tenancies {
+      tenantId
+      customerIds
+      customers {
+        tenantId
+        identifier
+        givenName
+        familyName
+        companyName
+      }
+    }
+  }
+}
+"""
+
+QUERY_METERING_POINTS = """
+query Monitor_MeteringPoints($tenantId: ID!, $customerIdentifier: ID!) {
+  customersByIdentifier(
+    tenantId: $tenantId
+    customerIdentifier: $customerIdentifier
+  ) {
+    customers {
+      identifier
+      meteringpoints(tenantId: $tenantId, includeFuture: false, includePast: false) {
+        meteringpoints {
+          identifier
+          gsrnIdentifier
+          meteringPointCode
+          type
+          status
+        }
+      }
+    }
+  }
+}
+"""
+
+QUERY_SUM_TIMESERIES = """
+query Monitor_SumTimeSeries(
+  $tenantId: ID!
+  $customerId: ID!
+  $meteringPointId: ID!
+  $contractType: ContractTypeEnum!
+  $measurementType: MeasurementType!
+  $resolution: ResolutionDuration!
+  $startDate: String!
+  $endDate: String!
+  $timezone: String
+) {
+  consumption {
+    sumTimeSeries(
+      tenantId: $tenantId
+      customerId: $customerId
+      meteringPointId: $meteringPointId
+      contractType: $contractType
+      measurementType: $measurementType
+      resolution: $resolution
+      startDate: $startDate
+      endDate: $endDate
+      timezone: $timezone
+    ) {
+      meteringPointIdentifier
+      measurementType
+      resolution
+      timeSeriesUnit
+      sumValues {
+        start
+        stop
+        value
+      }
+    }
+  }
+}
+"""
+
+
+def graphql_request(
+    id_token: str, query: str, variables: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    import requests
+
+    headers = {
+        "Authorization": id_token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    resp = requests.post(
+        GRAPHQL_URL,
+        headers=headers,
+        json={"query": query, "variables": variables or {}},
+        timeout=90,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"GraphQL HTTP {resp.status_code}: {resp.text[:400]}")
+    payload = resp.json()
+    if payload.get("errors"):
+        # 不把完整錯誤當成功；呼叫端可決定是否重試
+        raise RuntimeError(f"GraphQL errors: {payload['errors'][:3]!r}")
+    return payload
+
+
+def _pick_customers_from_jwt_and_api(
+    tokens: dict[str, str],
+) -> list[tuple[str, str]]:
+    """回傳 [(tenant_id, customer_id), ...]。"""
+    pairs: list[tuple[str, str]] = []
+    try:
+        payload = graphql_request(tokens["id_token"], QUERY_CUSTOMERSHIPS)
+        tenancies = (
+            ((payload.get("data") or {}).get("endUser") or {}).get("tenancies") or []
+        )
+        for tenancy in tenancies:
+            tenant_id = str(tenancy.get("tenantId") or "")
+            for cust in tenancy.get("customers") or []:
+                cid = str(cust.get("identifier") or "")
+                if tenant_id and cid:
+                    pairs.append((tenant_id, cid))
+            for cid in tenancy.get("customerIds") or []:
+                cid_s = str(cid)
+                if tenant_id and cid_s and (tenant_id, cid_s) not in pairs:
+                    pairs.append((tenant_id, cid_s))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Customerships GraphQL 失敗，改讀 JWT：%s", exc)
+
+    if pairs:
+        return pairs
+
+    # JWT custom:customerIds 備援
+    claims = _jwt_payload(tokens["id_token"])
+    raw = claims.get("custom:customerIds")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        return []
+    for tenant in parsed.get("tenants") or []:
+        tenant_id = str(tenant.get("tenantId") or "")
+        for cid in tenant.get("customerIds") or []:
+            if tenant_id and cid:
+                pairs.append((tenant_id, str(cid)))
+    return pairs
+
+
+def _list_metering_point_ids(id_token: str, tenant_id: str, customer_id: str) -> list[str]:
+    payload = graphql_request(
+        id_token,
+        QUERY_METERING_POINTS,
+        {"tenantId": tenant_id, "customerIdentifier": customer_id},
+    )
+    ids: list[str] = []
+    customers = (
+        ((payload.get("data") or {}).get("customersByIdentifier") or {}).get(
+            "customers"
+        )
+        or []
+    )
+    for cust in customers:
+        mwrap = (cust.get("meteringpoints") or {}).get("meteringpoints") or []
+        for mp in mwrap:
+            mid = mp.get("identifier") or mp.get("gsrnIdentifier") or mp.get(
+                "meteringPointCode"
+            )
+            if mid:
+                ids.append(str(mid))
+    return ids
+
+
+def fetch_range_via_graphql(
+    tokens: dict[str, str], start_day: date, end_day: date
+) -> list[HourlyReading]:
+    """直接用 GraphQL 抓 [start_day, end_day] 小時（或 15 分）用電。"""
+    log.info(
+        "GraphQL 抓取區間：%s → %s",
+        start_day.isoformat(),
+        end_day.isoformat(),
+    )
+    pairs = _pick_customers_from_jwt_and_api(tokens)
+    if not pairs:
+        raise RuntimeError("找不到 tenant/customer（GraphQL 與 JWT 皆無）")
+
+    readings: list[HourlyReading] = []
+    contract_types = ("Sales", "Grid", "Electricity")
+    measurement_types = ("ActivePower", "ActiveEnergy")
+    resolutions = ("PT1H", "PT15M")
+
+    for tenant_id, customer_id in pairs:
+        try:
+            mp_ids = _list_metering_point_ids(
+                tokens["id_token"], tenant_id, customer_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("列出計量點失敗 %s/%s：%s", tenant_id, customer_id, exc)
+            continue
+        if not mp_ids:
+            log.warning("tenant=%s customer=%s 無計量點", tenant_id, customer_id)
+            continue
+        log.info(
+            "tenant=%s customer=%s 計量點 %d 個",
+            tenant_id,
+            customer_id,
+            len(mp_ids),
+        )
+
+        for mp_id in mp_ids:
+            got = False
+            for contract_type in contract_types:
+                for measurement_type in measurement_types:
+                    for resolution in resolutions:
+                        try:
+                            payload = graphql_request(
+                                tokens["id_token"],
+                                QUERY_SUM_TIMESERIES,
+                                {
+                                    "tenantId": tenant_id,
+                                    "customerId": customer_id,
+                                    "meteringPointId": mp_id,
+                                    "contractType": contract_type,
+                                    "measurementType": measurement_type,
+                                    "resolution": resolution,
+                                    "startDate": start_day.isoformat(),
+                                    "endDate": end_day.isoformat(),
+                                    "timezone": "Europe/Helsinki",
+                                },
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug(
+                                "sumTimeSeries 嘗試失敗 %s/%s/%s：%s",
+                                contract_type,
+                                measurement_type,
+                                resolution,
+                                exc,
+                            )
+                            continue
+                        part = readings_from_payload(payload, start_day, end_day)
+                        if part:
+                            log.info(
+                                "取得 %d 筆（mp=%s %s/%s/%s）",
+                                len(part),
+                                mp_id,
+                                contract_type,
+                                measurement_type,
+                                resolution,
+                            )
+                            readings.extend(part)
+                            got = True
+                            break
+                    if got:
+                        break
+                if got:
+                    break
+            if not got:
+                log.warning("計量點 %s 無法取得時序", mp_id)
+
+    uniq = {r.timestamp: r for r in readings}
+    out = sorted(uniq.values(), key=lambda r: r.timestamp)
+    log.info("GraphQL 合計 %d 筆時段", len(out))
+    return out
+
+
+def parse_report_since() -> date | None:
+    raw = os.getenv("REPORT_SINCE", "").strip()
+    if not raw:
+        return None
+    return date.fromisoformat(raw)
+
+
+def write_report(
+    *,
+    start_day: date,
+    end_day: date,
+    readings: list[HourlyReading],
+    anomalies: list[HourlyReading],
+    total_kwh: float,
+    threshold: float,
+) -> Path:
+    out_dir = Path(__file__).resolve().parent / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "report.json"
+    # 每日彙總，方便一眼看空屋期間
+    by_day: dict[str, float] = {}
+    for r in readings:
+        day = r.timestamp[:10]
+        by_day[day] = round(by_day.get(day, 0.0) + r.kwh, 4)
+
+    payload = {
+        "start_day": start_day.isoformat(),
+        "end_day": end_day.isoformat(),
+        "threshold_kwh": threshold,
+        "total_kwh": total_kwh,
+        "anomaly_count": len(anomalies),
+        "anomalies": [r.__dict__ for r in anomalies],
+        "daily_totals_kwh": by_day,
+        "readings": [r.__dict__ for r in readings],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    log.info("已寫入報告 %s", path)
+
+    # 同步把每日摘要打到 log，方便在 Actions 直接看
+    log.info("=== 每日總用量（%s → %s）===", start_day, end_day)
+    for day, kwh in sorted(by_day.items()):
+        flag = " ⚠" if kwh > threshold * 24 else ""
+        log.info("%s  %6.3f kWh%s", day, kwh, flag)
+    if anomalies:
+        log.info("=== 超過閾值時段（前 50 筆）===")
+        for r in anomalies[:50]:
+            log.info("%s  %.4f kWh", r.timestamp, r.kwh)
+    else:
+        log.info("區間內無超過閾值 %.3f kWh 的時段", threshold)
+    return path
 
 
 def is_interesting_api_response(response: Response) -> bool:
@@ -711,32 +1038,52 @@ def analyze_anomalies(
 # ---------------------------------------------------------------------------
 
 def build_email_body(
-    target_day: date,
+    start_day: date,
+    end_day: date,
     readings: list[HourlyReading],
     anomalies: list[HourlyReading],
     total_kwh: float,
     threshold: float,
 ) -> str:
+    by_day: dict[str, float] = {}
+    for r in readings:
+        day = r.timestamp[:10]
+        by_day[day] = round(by_day.get(day, 0.0) + r.kwh, 4)
+
+    range_label = (
+        start_day.isoformat()
+        if start_day == end_day
+        else f"{start_day.isoformat()} → {end_day.isoformat()}"
+    )
     lines = [
         "芬蘭公寓用電監控警報（Oma Hehku）",
-        f"監控日期：{target_day.isoformat()}（Europe/Helsinki）",
+        f"監控區間：{range_label}（Europe/Helsinki）",
         f"閾值：{threshold} kWh／時段",
-        f"昨日總用電：{total_kwh:.4f} kWh",
+        f"區間總用電：{total_kwh:.4f} kWh",
         f"異常時段數：{len(anomalies)}",
         "",
-        "=== 超過閾值的時段 ===",
+        "=== 每日總用量 ===",
     ]
+    for day, kwh in sorted(by_day.items()):
+        lines.append(f"- {day}  →  {kwh:.4f} kWh")
+
+    lines.append("")
+    lines.append("=== 超過閾值的時段 ===")
     if anomalies:
-        for r in anomalies:
+        for r in anomalies[:100]:
             lines.append(f"- {r.timestamp}  →  {r.kwh:.4f} kWh")
+        if len(anomalies) > 100:
+            lines.append(f"... 另有 {len(anomalies) - 100} 筆省略")
     else:
         lines.append("（無）")
 
-    lines.append("")
-    lines.append("=== 完整時段摘要 ===")
-    for r in readings:
-        mark = " ⚠" if r.kwh > threshold else ""
-        lines.append(f"{r.timestamp}  {r.kwh:.4f} kWh{mark}")
+    # 單日報告才附完整小時表，避免區間信過長
+    if start_day == end_day:
+        lines.append("")
+        lines.append("=== 完整時段摘要 ===")
+        for r in readings:
+            mark = " ⚠" if r.kwh > threshold else ""
+            lines.append(f"{r.timestamp}  {r.kwh:.4f} kWh{mark}")
 
     lines.append("")
     lines.append("來源：Oma Hehku 自動化監控（GitHub Actions / 本機）")
@@ -771,13 +1118,47 @@ def send_alert_email(
 def main() -> int:
     log.info("=== Oma Hehku 用電監控開始 ===")
     settings = load_settings()
-    target_day = yesterday_helsinki()
+    end_day = yesterday_helsinki()
+    start_day = parse_report_since() or end_day
+    if start_day > end_day:
+        raise SystemExit(
+            f"REPORT_SINCE ({start_day}) 不可晚於昨天 ({end_day})"
+        )
 
-    readings = fetch_yesterday_consumption(
-        settings["username"], settings["password"]
+    log.info(
+        "分析區間：%s → %s",
+        start_day.isoformat(),
+        end_day.isoformat(),
     )
+
+    tokens = cognito_authenticate(settings["username"], settings["password"])
+    readings: list[HourlyReading] = []
+    try:
+        readings = fetch_range_via_graphql(tokens, start_day, end_day)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("GraphQL 直打失敗，改走瀏覽器攔截：%s", exc)
+
+    if not readings and start_day == end_day:
+        # 瀏覽器路徑目前只保證「昨天」單日（攔截頁面預設區間）
+        readings = fetch_yesterday_consumption(
+            settings["username"], settings["password"]
+        )
+    elif not readings:
+        raise SystemExit(
+            "無法取得區間用電資料（GraphQL 失敗且非單日，略過瀏覽器備援）。"
+            "請查看 Actions log。"
+        )
+
     anomalies, total_kwh = analyze_anomalies(
         readings, settings["kwh_threshold"]
+    )
+    write_report(
+        start_day=start_day,
+        end_day=end_day,
+        readings=readings,
+        anomalies=anomalies,
+        total_kwh=total_kwh,
+        threshold=settings["kwh_threshold"],
     )
 
     should_notify = bool(anomalies) or settings["always_notify"]
@@ -786,17 +1167,23 @@ def main() -> int:
         log.info("=== 完成 ===")
         return 0
 
+    range_label = (
+        start_day.isoformat()
+        if start_day == end_day
+        else f"{start_day.isoformat()}~{end_day.isoformat()}"
+    )
     subject = (
         f"🚨 [用電異常警報] 芬蘭公寓偵測到異常耗電 ({len(anomalies)} 筆異常)"
     )
     if not anomalies and settings["always_notify"]:
         subject = (
-            f"[用電監控摘要] {target_day.isoformat()} "
+            f"[用電監控摘要] {range_label} "
             f"總用量 {total_kwh:.3f} kWh（測試通知）"
         )
 
     body = build_email_body(
-        target_day,
+        start_day,
+        end_day,
         readings,
         anomalies,
         total_kwh,
