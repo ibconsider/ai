@@ -34,7 +34,25 @@ export async function findOpenAlertIssue(routeId, labels) {
   return data.items?.[0] || null;
 }
 
-export async function createOrUpdateAlertIssue({ title, body, labels, routeId }) {
+/**
+ * True when an existing alert issue was updated within the cooldown window.
+ * Used to avoid spamming phone push / issue comments on every cron tick.
+ */
+export function isWithinCooldown(issue, cooldownHours) {
+  if (!issue || !cooldownHours || cooldownHours <= 0) return false;
+  const updated = Date.parse(issue.updated_at || issue.updatedAt || "");
+  if (!Number.isFinite(updated)) return false;
+  const ageMs = Date.now() - updated;
+  return ageMs < cooldownHours * 3600 * 1000;
+}
+
+export async function createOrUpdateAlertIssue({
+  title,
+  body,
+  labels,
+  routeId,
+  cooldownHours = 0,
+}) {
   const headers = ghHeaders();
   if (!headers) {
     console.log("[notify] No GITHUB_TOKEN — skip issue create. Report only.");
@@ -42,6 +60,15 @@ export async function createOrUpdateAlertIssue({ title, body, labels, routeId })
   }
 
   const existing = await findOpenAlertIssue(routeId, labels);
+  if (existing && isWithinCooldown(existing, cooldownHours)) {
+    return {
+      skipped: true,
+      reason: "cooldown",
+      url: existing.html_url,
+      number: existing.number,
+      updatedAt: existing.updated_at,
+    };
+  }
   if (existing) {
     const res = await fetch(existing.comments_url, {
       method: "POST",

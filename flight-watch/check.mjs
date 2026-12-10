@@ -239,15 +239,26 @@ async function main() {
     for (const label of config.alert.githubIssueLabels) {
       await ensureLabel(label);
     }
+    const cooldownHours = Number(config.alert.cooldownHours || 0);
+    const nearMissRatio = Number(config.alert.nearMissRatio || 0);
+    const digestHours = Number(config.alert.statusDigestHours || 0);
+
     for (const r of results) {
-      if (!r.belowThreshold || !r.best) continue;
+      if (!r.best) continue;
       const route = config.routes.find((x) => x.id === r.routeId);
+      const nearMiss =
+        !r.belowThreshold &&
+        nearMissRatio > 1 &&
+        r.best.priceTwd < route.thresholdTwd * nearMissRatio;
+      if (!r.belowThreshold && !nearMiss) continue;
+
       const marketCfg = marketCfgOf(r.best);
       const links = buildVerifyLinks(route, r.best, {
         locale: marketCfg.locale || "en",
         currency: r.best.currency,
       });
-      const title = `${config.alert.titlePrefix}｜${r.label}｜${r.best.priceTwd.toLocaleString()} TWD（${r.best.departDate}） [${r.routeId}]`;
+      const kind = r.belowThreshold ? "達標" : "接近門檻";
+      const title = `${config.alert.titlePrefix}｜${kind}｜${r.label}｜${r.best.priceTwd.toLocaleString()} TWD（${r.best.departDate}） [${r.routeId}]`;
       const body = buildIssueBody(
         route,
         r.best,
@@ -264,29 +275,90 @@ async function main() {
         body,
         labels: config.alert.githubIssueLabels,
         routeId: r.routeId,
+        cooldownHours,
       });
-      console.log("[notify:github]", r.routeId, result);
+      console.log("[notify:github]", r.routeId, kind, result);
+      if (result?.skipped && result.reason === "cooldown") {
+        console.log(`[notify] skip push ${r.routeId} — cooldown ${cooldownHours}h`);
+        continue;
+      }
 
-      const dateList = r.belowDates
+      const dateList = (r.belowDates || [])
         .map((d) => `${d.departDate}≈${d.priceTwd.toLocaleString()}TWD`)
         .join("、");
       const xfer =
         r.best.transfers === 0 ? "直飛" : `${r.best.transfers} 次轉機`;
       const push = await notifyAllChannels({
-        title: `✈️ 機票達標 ${r.best.priceTwd.toLocaleString()} TWD`,
+        title: r.belowThreshold
+          ? `✈️ 機票達標 ${r.best.priceTwd.toLocaleString()} TWD`
+          : `👀 接近門檻 ${r.best.priceTwd.toLocaleString()} TWD`,
         message: [
-          `${r.label}`,
+          `${r.label}（${kind}）`,
           `${route.origin}→${route.destination}｜最低 ${r.best.departDate}｜${xfer}`,
           `${r.best.price.toLocaleString()} ${r.best.currency} ≈ ${r.best.priceTwd.toLocaleString()} TWD`,
-          `達標日期 ${r.belowDates.length} 天：${dateList}`,
-          `區間 ${config.dateRange.start}→${config.dateRange.end}（會查完整區間，不是只查首日）`,
+          `門檻 ${route.thresholdTwd.toLocaleString()} TWD`,
+          r.belowThreshold && dateList
+            ? `達標日期 ${r.belowDates.length} 天：${dateList}`
+            : `尚未達標，但仍在門檻 ×${nearMissRatio} 內`,
+          `區間 ${config.dateRange.start}→${config.dateRange.end}`,
           `立刻打開連結確認／下訂（快取價會過期）`,
           links.googleFlights,
-        ].join("\n"),
+        ]
+          .filter(Boolean)
+          .join("\n"),
         clickUrl: links.googleFlights,
-        priority: "urgent",
+        priority: r.belowThreshold ? "urgent" : "default",
       });
       console.log("[notify:push]", r.routeId, push);
+    }
+
+    // Quiet periodic digest so silence ≠ "broken".
+    if (digestHours > 0) {
+      const lines = results.map((r) => {
+        if (!r.best) {
+          return `${r.label}：快取無報價（門檻 ${r.thresholdTwd.toLocaleString()}）`;
+        }
+        const gap = r.best.priceTwd - r.thresholdTwd;
+        const gapTxt =
+          gap < 0
+            ? `低於門檻 ${Math.abs(gap).toLocaleString()}`
+            : `高於門檻 ${gap.toLocaleString()}`;
+        return `${r.label}：${r.best.priceTwd.toLocaleString()} TWD（${r.best.departDate}，${gapTxt}）`;
+      });
+      const digestBody = [
+        `## 機票監控現況摘要`,
+        "",
+        `區間：${config.dateRange.start} → ${config.dateRange.end}`,
+        "",
+        ...lines.map((l) => `- ${l}`),
+        "",
+        `_每 ${digestHours} 小時最多推一次；達標／接近門檻仍會另外緊急通知。_`,
+        "",
+        `檢查時間（UTC）：${new Date().toISOString()}`,
+      ].join("\n");
+      const digest = await createOrUpdateAlertIssue({
+        title: `機票監控現況｜${config.dateRange.start}→${config.dateRange.end} [status-digest]`,
+        body: digestBody,
+        labels: config.alert.githubIssueLabels,
+        routeId: "status-digest",
+        cooldownHours: digestHours,
+      });
+      console.log("[notify:digest:github]", digest);
+      if (!(digest?.skipped && digest.reason === "cooldown")) {
+        const push = await notifyAllChannels({
+          title: `機票現況摘要`,
+          message: [
+            `區間 ${config.dateRange.start}→${config.dateRange.end}`,
+            ...lines,
+            `（摘要每 ${digestHours}h；達標另推緊急通知）`,
+          ].join("\n"),
+          clickUrl: digest?.url || undefined,
+          priority: "default",
+        });
+        console.log("[notify:digest:push]", push);
+      } else {
+        console.log(`[notify] skip digest — cooldown ${digestHours}h`);
+      }
     }
   }
 

@@ -38,6 +38,8 @@
   ],
   "alert": {
     "cooldownHours": 24,
+    "nearMissRatio": 1.2,
+    "statusDigestHours": 48,
     "githubIssueLabels": ["flight-alert"],
     "titlePrefix": "✈️ 機票達標"
   }
