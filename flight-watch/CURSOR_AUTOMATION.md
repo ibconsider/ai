@@ -17,11 +17,12 @@ GitHub Actions + ntfy 已負責查價與手機提示聲。若還想用 Cursor �
 ```text
 你是機票價格核價助理。去程赴台已訂妥；請檢查下列**回程**單程經濟艙（允許多趟轉機），並用「目的地國家語系＋當地貨幣」開啟 Google Flights 查價（不要只用台灣站／TWD），再換算成台幣回報。
 
-日期區間（出發）：2027-01-10 到 2027-02-15
+日期區間（出發）：2027-01-10 到 2027-02-16
 
 航線與門檻：
 1) 回程｜台北 TPE → 赫爾辛基 HEL：低於 18000 TWD
 2) 回程｜台北 TPE → 伊斯坦堡 IST：低於 13500 TWD
+3) 若 IST 達標：再查抵達 IST 後 20 小時內 IST→HEL 最低價（自助銜接）
 
 查價方式（務必做）：
 - 芬蘭線：Google Flights 用 hl=fi、curr=EUR
@@ -33,6 +34,7 @@ GitHub Actions + ntfy 已負責查價與手機提示聲。若還想用 Cursor �
 輸出（繁體中文）：
 - 每條航線最低價、出發日、轉機次數、哪個語系／貨幣較便宜
 - 是否達標；可點的 Google Flights 連結
+- IST 達標時附上銜接 HEL 的最低價與是否可能在 20h 內起飛
 - 達標第一行寫「🚨 達標」
 
 可先執行：`node flight-watch/check.mjs`（若有 TRAVELPAYOUTS_TOKEN）。
