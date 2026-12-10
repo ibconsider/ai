@@ -11,12 +11,31 @@ on:
         description: "即使無異常也寄送摘要信（測試用）"
         type: boolean
         default: false
+  pull_request:
+    paths:
+      - "hehku-monitor/**"
+      - ".github/workflows/daily_check.yml"
 
 permissions:
   contents: read
 
 jobs:
+  lint:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hehku-monitor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check
+        run: python -m py_compile monitor.py
+
   check:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:
