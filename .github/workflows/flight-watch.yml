@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       notify:
-        description: "GitHub issue + phone push when under threshold"
+        description: "查價後若達標／接近門檻／摘要到期 → 開 Issue + Discord 推播（不是寄 Gmail）"
         type: boolean
         default: true
       test_push:
-        description: "Test phone push only (Telegram/ntfy/Discord) — no price check"
+        description: "⚠️ 只測 Discord 推播（會跳過查價；要查機票請保持關閉）"
         type: boolean
         default: false
   pull_request:
@@ -70,6 +70,18 @@ jobs:
             exit 1
           fi
 
+      - name: Show run mode
+        run: |
+          echo "event=${{ github.event_name }}"
+          echo "test_push=${{ inputs.test_push }}"
+          echo "notify=${{ inputs.notify }}"
+          if [ "${{ inputs.test_push }}" = "true" ]; then
+            echo "::warning::test_push=true → 只測推播，不會查機票、也不會因達標開 Issue／寄信。"
+            echo "請到 Discord 看測試訊息（不是 Gmail）。"
+          else
+            echo "會執行查價。達標通知走 Discord（已設定）＋ GitHub Issue；目前未設定會寄 Gmail 的管道。"
+          fi
+
       - name: Test phone push channels
         if: ${{ inputs.test_push == true }}
         env:
@@ -101,11 +113,14 @@ jobs:
           PUSHOVER_API_TOKEN: ${{ secrets.PUSHOVER_API_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           PUSHOVER_SOUND: ${{ secrets.PUSHOVER_SOUND }}
-          SHOULD_NOTIFY: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
+          # schedule always notifies; manual uses the notify checkbox (default true)
+          SHOULD_NOTIFY: ${{ github.event_name == 'schedule' && 'true' || (inputs.notify == true && 'true' || 'false') }}
         run: |
+          echo "SHOULD_NOTIFY=$SHOULD_NOTIFY"
           if [ "$SHOULD_NOTIFY" = "true" ]; then
             node flight-watch/check.mjs --notify
           else
+            echo "::notice::notify=false → 只查價寫報告，不推播。"
             node flight-watch/check.mjs
           fi
 
