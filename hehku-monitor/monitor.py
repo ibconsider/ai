@@ -247,13 +247,55 @@ def save_error_screenshot(page: Page | None, reason: str) -> None:
         log.warning("截圖失敗：%s", exc)
 
 
+def _page_error_snippet(page: Page) -> str:
+    """擷取登入頁可見錯誤／提示，方便 Actions log 除錯（不含密碼）。"""
+    selectors = (
+        '[role="alert"]',
+        ".chakra-alert",
+        "[data-status='error']",
+        "text=/virhe|error|väärä|invalid|not authorized|failed/i",
+    )
+    snippets: list[str] = []
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            count = min(loc.count(), 5)
+            for i in range(count):
+                text = loc.nth(i).inner_text(timeout=1_000).strip()
+                if text and text not in snippets:
+                    snippets.append(text[:300])
+        except Exception:  # noqa: BLE001
+            continue
+    return " | ".join(snippets)
+
+
+def _fill_react_input(locator, value: str) -> None:
+    """
+    React controlled input：單純 fill() 有時只改 DOM、不更新 state，
+    送出仍像空值 → 停在登入頁。改為 click → 全選清除 → 逐字輸入。
+    """
+    locator.click(timeout=10_000)
+    locator.fill("")
+    locator.press("ControlOrMeta+A")
+    locator.press("Backspace")
+    locator.press_sequentially(value, delay=15)
+    # 觸發 blur，讓表單驗證跑完
+    locator.evaluate("el => el.blur()")
+
+
 def login(page: Page, username: str, password: str) -> None:
     """登入 Oma Hehku。選擇器可能隨改版變動，請對照 F12 微調。"""
+    if "@" not in username or "." not in username.split("@")[-1]:
+        log.warning(
+            "HEHKU_USERNAME 看起來不像完整 Email（需含 @ 與網域，例如 name@gmail.com）。"
+            "請到 GitHub Secrets 確認沒有少打 .com 或多餘空白。"
+        )
+
     log.info("開啟登入頁：%s", LOGIN_URL)
     page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60_000)
 
     # TODO: 請依實際網頁結構微調此選擇器
-    # Cognito 表單欄位 name 通常為 username / password
+    # 畫面標題「Kirjaudu Oma Hehkuun」，按鈕「Kirjaudu」
     username_sel = (
         'input[name="username"], input[type="email"], '
         'input[autocomplete="username"], input[id*="username" i]'
@@ -262,13 +304,8 @@ def login(page: Page, username: str, password: str) -> None:
         'input[name="password"], input[type="password"], '
         'input[autocomplete="current-password"]'
     )
-    # TODO: 請依實際網頁結構微調此選擇器（按鈕文案可能是「Kirjaudu」）
-    submit_sel = (
-        'button[type="submit"], '
-        'button:has-text("Kirjaudu"), '
-        'button:has-text("Sign in"), '
-        'button:has-text("Log in")'
-    )
+    # TODO: 請依實際網頁結構微調此選擇器（按鈕文案為「Kirjaudu」）
+    submit_sel = 'button[type="submit"]:has-text("Kirjaudu"), button:has-text("Kirjaudu")'
 
     try:
         page.wait_for_selector(username_sel, timeout=30_000)
@@ -277,29 +314,88 @@ def login(page: Page, username: str, password: str) -> None:
         save_error_screenshot(page, "找不到登入表單欄位")
         raise SystemExit("登入表單超時：請檢查選擇器或帳密流程是否改為 OTP")
 
-    page.fill(username_sel, username)
-    page.fill(password_sel, password)
-    log.info("已填入帳密，點擊登入…")
-    page.click(submit_sel)
+    user_input = page.locator(username_sel).first
+    pass_input = page.locator(password_sel).first
+    _fill_react_input(user_input, username)
+    _fill_react_input(pass_input, password)
 
-    # 登入成功後通常會離開 /login；若出現 MFA／銀行識別會停在挑戰頁
+    # 確認欄位值已寫入（仍可能被 React 覆蓋；僅作診斷）
+    filled_user = user_input.input_value()
+    log.info(
+        "已填入帳密（username 長度=%d，畫面值長度=%d），點擊 Kirjaudu…",
+        len(username),
+        len(filled_user),
+    )
+    if filled_user and filled_user != username:
+        log.warning("畫面 username 與 Secret 不一致，請檢查 Secrets 是否有多餘空白／截斷")
+
+    auth_errors: list[str] = []
+
+    def on_response(response: Response) -> None:
+        url = response.url.lower()
+        if "cognito-idp" not in url and "amazoncognito" not in url:
+            return
+        try:
+            body = response.text()
+        except Exception:  # noqa: BLE001
+            return
+        if response.status >= 400 or any(
+            key in body
+            for key in (
+                "NotAuthorizedException",
+                "UserNotFoundException",
+                "UserNotConfirmedException",
+                "PasswordResetRequiredException",
+            )
+        ):
+            # 不記錄完整 body（可能含敏感資訊），只記關鍵字
+            for key in (
+                "NotAuthorizedException",
+                "UserNotFoundException",
+                "UserNotConfirmedException",
+                "PasswordResetRequiredException",
+                "InvalidParameterException",
+            ):
+                if key in body:
+                    auth_errors.append(key)
+            auth_errors.append(f"http_{response.status}")
+
+    page.on("response", on_response)
+    page.locator(submit_sel).first.click()
+
+    # 登入成功後通常會離開 /login
     try:
         page.wait_for_url(
             lambda url: "/login" not in url.lower(),
-            timeout=60_000,
+            timeout=45_000,
         )
     except PlaywrightTimeoutError:
         # 有些 SPA 登入後仍短暫停在同頁，改偵測導覽列／首頁元素
         # TODO: 請依實際網頁結構微調此選擇器
         home_marker = (
             'a[href="/reporting"], a[href*="reporting"], '
-            'nav, [data-testid*="home" i]'
+            'a[href="/"], nav'
         )
         try:
-            page.wait_for_selector(home_marker, timeout=15_000)
+            page.wait_for_function(
+                """() => !window.location.pathname.includes('/login')""",
+                timeout=20_000,
+            )
         except PlaywrightTimeoutError:
-            save_error_screenshot(page, "登入後未離開登入頁（可能 OTP／密碼錯誤）")
-            raise SystemExit("登入失敗或需要額外驗證（截圖已存）")
+            try:
+                page.wait_for_selector(home_marker, timeout=5_000)
+            except PlaywrightTimeoutError:
+                ui_err = _page_error_snippet(page)
+                cognito = ", ".join(dict.fromkeys(auth_errors)) or "（無 Cognito 錯誤關鍵字）"
+                save_error_screenshot(
+                    page,
+                    f"登入後未離開登入頁；Cognito={cognito}；UI={ui_err or '無可見錯誤'}",
+                )
+                raise SystemExit(
+                    "登入失敗。請用瀏覽器手動開 https://oma.hehkuenergia.fi/login "
+                    "確認同一組帳密可登入；Secrets 的 HEHKU_USERNAME 須為完整 Email。"
+                    f" Cognito={cognito}"
+                )
 
     log.info("登入成功，目前 URL：%s", page.url)
 
