@@ -20,6 +20,11 @@ async function postWebhook(webhook, payload) {
 }
 
 export async function sendDiscordAlert({ title, message, clickUrl }) {
+  // Prefer GitHub Issue email → iOS Shortcuts sound; Discord is optional backup.
+  if (/^(1|true|yes)$/i.test(String(process.env.ALERT_SKIP_DISCORD || "").trim())) {
+    console.log("[discord] ALERT_SKIP_DISCORD set — skip (email/Shortcuts path).");
+    return { skipped: true, reason: "ALERT_SKIP_DISCORD" };
+  }
   const webhook = process.env.DISCORD_WEBHOOK_URL?.trim();
   if (!webhook) {
     console.log("[discord] DISCORD_WEBHOOK_URL not set — skip.");

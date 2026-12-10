@@ -95,6 +95,8 @@ jobs:
           PUSHOVER_API_TOKEN: ${{ secrets.PUSHOVER_API_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           PUSHOVER_SOUND: ${{ secrets.PUSHOVER_SOUND }}
+          # Prefer email → Shortcuts sound; skip Discord unless you unset this.
+          ALERT_SKIP_DISCORD: "true"
         run: node flight-watch/test-push.mjs
 
       - name: Run flight watch
@@ -113,6 +115,8 @@ jobs:
           PUSHOVER_API_TOKEN: ${{ secrets.PUSHOVER_API_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           PUSHOVER_SOUND: ${{ secrets.PUSHOVER_SOUND }}
+          # Prefer email → Shortcuts sound; skip Discord unless you unset this.
+          ALERT_SKIP_DISCORD: "true"
           # schedule always notifies; manual uses the notify checkbox (default true)
           SHOULD_NOTIFY: ${{ github.event_name == 'schedule' && 'true' || (inputs.notify == true && 'true' || 'false') }}
         run: |

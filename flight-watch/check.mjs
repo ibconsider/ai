@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadRatesToTwd, toTwd } from "./lib/fx.mjs";
@@ -400,8 +400,12 @@ async function main() {
         locale: marketCfg.locale || "en",
         currency: r.best.currency,
       });
+      // Title MUST contain「機票達標」so iOS Mail → Shortcuts sound filter matches.
+      // Near-miss uses a different subject so it does not false-alarm the same Shortcut.
       const kind = r.belowThreshold ? "達標" : "接近門檻";
-      const title = `${config.alert.titlePrefix}｜${kind}｜${r.label}｜${r.best.priceTwd.toLocaleString()} TWD（${r.best.departDate}） [${r.routeId}]`;
+      const title = r.belowThreshold
+        ? `${config.alert.titlePrefix}｜${r.label}｜${r.best.priceTwd.toLocaleString()} TWD（${r.best.departDate}） [${r.routeId}]`
+        : `👀 機票接近門檻｜${r.label}｜${r.best.priceTwd.toLocaleString()} TWD（${r.best.departDate}） [${r.routeId}]`;
       const body = buildIssueBody(
         route,
         r.best,
@@ -463,7 +467,8 @@ async function main() {
       console.log("[notify:push]", r.routeId, push);
     }
 
-    // Quiet periodic digest so silence ≠ "broken".
+    // Quiet periodic digest (log / optional GitHub). Default: no GitHub Issue,
+    // so Shortcuts listening for「機票達標」are not woken by summary mail.
     if (digestHours > 0) {
       const lines = results.map((r) => {
         if (!r.best) {
@@ -483,32 +488,29 @@ async function main() {
         "",
         ...lines.map((l) => `- ${l}`),
         "",
-        `_每 ${digestHours} 小時最多推一次；達標／接近門檻仍會另外緊急通知。_`,
+        `_每 ${digestHours} 小時最多一次；達標另開「機票達標」Issue 才會觸發郵件捷徑播聲音。_`,
         "",
         `檢查時間（UTC）：${new Date().toISOString()}`,
       ].join("\n");
-      const digest = await createOrUpdateAlertIssue({
-        title: `機票監控現況｜${config.dateRange.start}→${config.dateRange.end} [status-digest]`,
-        body: digestBody,
-        labels: config.alert.githubIssueLabels,
-        routeId: "status-digest",
-        cooldownHours: digestHours,
-      });
-      console.log("[notify:digest:github]", digest);
-      if (!(digest?.skipped && digest.reason === "cooldown")) {
-        const push = await notifyAllChannels({
-          title: `機票現況摘要`,
-          message: [
-            `區間 ${config.dateRange.start}→${config.dateRange.end}`,
-            ...lines,
-            `（摘要每 ${digestHours}h；達標另推緊急通知）`,
-          ].join("\n"),
-          clickUrl: digest?.url || undefined,
-          priority: "default",
+      console.log("[digest]\n" + digestBody);
+      if (process.env.GITHUB_STEP_SUMMARY) {
+        try {
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, digestBody + "\n");
+        } catch (err) {
+          console.warn("[digest] step summary write failed", err);
+        }
+      }
+      if (config.alert.statusDigestGithub) {
+        const digest = await createOrUpdateAlertIssue({
+          title: `機票監控現況｜${config.dateRange.start}→${config.dateRange.end} [status-digest]`,
+          body: digestBody,
+          labels: config.alert.githubIssueLabels,
+          routeId: "status-digest",
+          cooldownHours: digestHours,
         });
-        console.log("[notify:digest:push]", push);
+        console.log("[notify:digest:github]", digest);
       } else {
-        console.log(`[notify] skip digest — cooldown ${digestHours}h`);
+        console.log("[notify:digest:github] skipped (statusDigestGithub=false)");
       }
     }
   }
