@@ -33,6 +33,9 @@
 
 ```bash
 node flight-watch/check.mjs --dry-run
+# 快取空白時的即時備援需要：
+#   cd flight-watch && npm install
+#   本機需有 Chrome / Chromium
 NTFY_TOPIC=your-topic node flight-watch/test-ntfy.mjs
 ```
 
@@ -44,7 +47,7 @@ NTFY_TOPIC=your-topic node flight-watch/test-ntfy.mjs
 
 - Travelpayouts 是快取價（約 2–7 天），**推播後請立刻點連結確認可訂價**。
 - 每次會掃完整日期區間（不是首日達標就停）；通知會列出**所有快取裡低於門檻的日期**，並附預填日期的 Google Flights 連結（`tfs=`，舊的 `#flt=` 已失效）。
-- 遠期航線快取常不完整：Google 現場看得到的日期，若快取沒有，就不會出現在達標清單。芬蘭線若 month-matrix 空白，會再試 week-matrix／latest。
+- 遠期航線快取常不完整。若某航線快取是 **0 筆**，會改用即時備援：先試 Google Flights，被擋則改查 Kayak 台灣站（TWD），再跟門檻比較。
 - **為什麼 12/3 起芬蘭曾沒報價：** API 沒報錯，是 Aviasales 快取裡該區間的 TPE→HEL 報價過期且沒人重新搜尋（快取約只留數天）。不是程式停查。
 - 土耳其達標時會估算抵達 IST 時刻，再查 **20 小時內** IST→HEL 最低價（快取常無精確鐘點，連結需人工確認能否銜接）。
 - 達標／接近門檻（門檻 × `nearMissRatio`）會推播；另每 `statusDigestHours` 小時推一次現況摘要，避免「沒通知＝以為壞掉」。同航線有 `cooldownHours` 冷卻。

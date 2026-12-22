@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadRatesToTwd, toTwd } from "./lib/fx.mjs";
 import { searchRouteMarket, searchRouteOnDates } from "./lib/travelpayouts.mjs";
+import { searchLiveFallback } from "./lib/live-fallback.mjs";
 import { buildVerifyLinks } from "./lib/links.mjs";
 import { createOrUpdateAlertIssue, ensureLabel } from "./lib/github.mjs";
 import { notifyAllChannels } from "./lib/notify-all.mjs";
@@ -202,6 +203,28 @@ async function findConnectionsForHits(route, belowOffers, rates) {
         console.error("[connection]", connRoute.origin, connRoute.destination, err);
       }
     }
+    if (raw.length === 0 && dateSet.size) {
+      try {
+        console.log(
+          `[live-fallback] connection ${connRoute.origin}→${connRoute.destination} cache empty; querying live`
+        );
+        const live = await searchLiveFallback(connRoute, config.dateRange, {
+          dates: [...dateSet],
+        });
+        const twMarket = {
+          market: "tw",
+          currency: "twd",
+          locale: "zh",
+          label: "即時備援 (TWD)",
+        };
+        for (const o of live.offers) raw.push({ ...o, _marketCfg: twMarket });
+        if (live.errors.length) {
+          console.warn("[live-fallback:connection]", live.errors.slice(0, 5));
+        }
+      } catch (err) {
+        console.error("[live-fallback:connection]", err);
+      }
+    }
   }
 
   const allRanked = [];
@@ -264,6 +287,31 @@ async function checkRoute(route, rates) {
       for (const o of offers) all.push({ ...o, _marketCfg: marketCfg });
     } catch (err) {
       errors.push({ market: marketCfg.market, message: String(err.message || err) });
+    }
+  }
+
+  if (!dryRun && all.length === 0) {
+    try {
+      console.log(
+        `[live-fallback] ${route.origin}→${route.destination} cache empty; querying Google/Kayak live`
+      );
+      const live = await searchLiveFallback(route, config.dateRange);
+      const twMarket = {
+        market: "tw",
+        currency: "twd",
+        locale: "zh",
+        label: "即時備援 (TWD)",
+      };
+      for (const o of live.offers) all.push({ ...o, _marketCfg: twMarket });
+      for (const e of live.errors) errors.push(e);
+      console.log(
+        `[live-fallback] source=${live.source || "none"} offers=${live.offers.length}`
+      );
+    } catch (err) {
+      errors.push({
+        market: "live-fallback",
+        message: String(err.message || err),
+      });
     }
   }
 

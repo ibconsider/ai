@@ -45,12 +45,14 @@ jobs:
           node --check flight-watch/lib/discord.mjs
           node --check flight-watch/lib/pushover.mjs
           node --check flight-watch/lib/notify-all.mjs
+          node --check flight-watch/lib/live-fallback.mjs
           node --check flight-watch/test-push.mjs
           node flight-watch/check.mjs --dry-run
 
   check:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,6 +61,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Install live-fallback deps
+        if: ${{ inputs.test_push != true }}
+        run: |
+          npm install --prefix flight-watch
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v google-chrome-stable >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y google-chrome-stable || sudo apt-get install -y chromium-browser || true
+          fi
+          google-chrome --version || google-chrome-stable --version || chromium-browser --version || true
 
       - name: Require Travelpayouts token
         if: ${{ inputs.test_push != true }}
