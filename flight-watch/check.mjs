@@ -211,13 +211,18 @@ async function findConnectionsForHits(route, belowOffers, rates) {
         const live = await searchLiveFallback(connRoute, config.dateRange, {
           dates: [...dateSet],
         });
-        const twMarket = {
-          market: "tw",
-          currency: "twd",
-          locale: "zh",
-          label: "即時備援 (TWD)",
-        };
-        for (const o of live.offers) raw.push({ ...o, _marketCfg: twMarket });
+        for (const o of live.offers) {
+          const cur = String(o.currency || "TWD").toLowerCase();
+          raw.push({
+            ...o,
+            _marketCfg: {
+              market: o.market || "tw",
+              currency: cur,
+              locale: cur === "twd" ? "zh" : "en",
+              label: `即時備援 (${String(o.currency || "TWD").toUpperCase()})`,
+            },
+          });
+        }
         if (live.errors.length) {
           console.warn("[live-fallback:connection]", live.errors.slice(0, 5));
         }
@@ -293,16 +298,21 @@ async function checkRoute(route, rates) {
   if (!dryRun && all.length === 0) {
     try {
       console.log(
-        `[live-fallback] ${route.origin}→${route.destination} cache empty; querying Google/Kayak live`
+        `[live-fallback] ${route.origin}→${route.destination} cache empty; querying Google/Kayak/Momondo live`
       );
       const live = await searchLiveFallback(route, config.dateRange);
-      const twMarket = {
-        market: "tw",
-        currency: "twd",
-        locale: "zh",
-        label: "即時備援 (TWD)",
-      };
-      for (const o of live.offers) all.push({ ...o, _marketCfg: twMarket });
+      for (const o of live.offers) {
+        const cur = String(o.currency || "TWD").toLowerCase();
+        all.push({
+          ...o,
+          _marketCfg: {
+            market: o.market || "tw",
+            currency: cur,
+            locale: cur === "twd" ? "zh" : "en",
+            label: `即時備援 (${String(o.currency || "TWD").toUpperCase()})`,
+          },
+        });
+      }
       for (const e of live.errors) errors.push(e);
       console.log(
         `[live-fallback] source=${live.source || "none"} offers=${live.offers.length}`

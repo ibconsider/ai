@@ -1,6 +1,8 @@
 /**
  * Live fare fallback when Travelpayouts/Aviasales cache is empty.
- * Uses a real Chrome session: try Google Flights, then Kayak Taiwan (TWD).
+ * Skyscanner blocks bots (captcha) and its official API needs a partner key,
+ * so we use a real Chrome session against sources that still return prices:
+ * Google Flights → Kayak TW → Momondo.
  */
 import { existsSync } from "node:fs";
 import { googleFlightsSearchUrl } from "./google-flights-tfs.mjs";
@@ -51,7 +53,7 @@ async function launchBrowser() {
     throw new Error("Chrome/Chromium not found for live fare fallback");
   }
   const puppeteer = await loadPuppeteer();
-  const browser = await puppeteer.default.launch({
+  return puppeteer.default.launch({
     executablePath,
     headless: "new",
     args: [
@@ -61,7 +63,6 @@ async function launchBrowser() {
       "--window-size=1280,900",
     ],
   });
-  return browser;
 }
 
 async function newPage(browser) {
@@ -75,59 +76,82 @@ async function newPage(browser) {
   return page;
 }
 
-function parseKayakPoll(payload, { origin, destination, date }) {
-  if (!payload || payload.status !== "complete") return null;
+async function pageDiagnostics(page) {
+  try {
+    const title = await page.title();
+    const href = page.url();
+    const snippet = await page.evaluate(
+      () => document.body?.innerText?.replace(/\s+/g, " ").slice(0, 180) || ""
+    );
+    return `${href} | ${title} | ${snippet}`;
+  } catch (err) {
+    return String(err.message || err);
+  }
+}
+
+function parsePollBest(payload, { origin, destination, date, source, market, currency }) {
+  if (!payload) return null;
+  const usable =
+    payload.status === "complete" ||
+    (Array.isArray(payload.results) && payload.results.some((r) => r?.type === "core"));
+  if (!usable) return null;
+
   let best = null;
   for (const row of payload.results || []) {
     if (row?.type !== "core") continue;
     const prices = [];
     for (const opt of row.bookingOptions || []) {
       const p = opt?.displayPrice?.price;
-      if (Number.isFinite(p) && p > 0) prices.push(p);
+      const c = String(opt?.displayPrice?.currency || currency).toUpperCase();
+      if (Number.isFinite(p) && p > 0) prices.push({ price: p, currency: c });
     }
     if (!prices.length) continue;
-    const price = Math.min(...prices);
+    prices.sort((a, b) => a.price - b.price);
+    const pick = prices[0];
     const leg = row.legs?.[0];
     const segs = leg?.segments || [];
     const transfers = Math.max(0, segs.length - 1);
     const legId = String(leg?.id || "");
     if (origin && legId && !legId.startsWith(origin)) continue;
     if (destination && legId && !legId.includes(destination)) continue;
-    if (!best || price < best.price) {
+    if (!best || pick.price < best.price) {
       best = {
-        source: "kayak-live",
-        market: "tw",
-        currency: "TWD",
+        source,
+        market,
+        currency: pick.currency,
         departDate: date,
-        price,
+        price: pick.price,
         transfers,
         airline: null,
         flightNumber: null,
         expiresAt: null,
-        gate: "kayak",
+        gate: source,
       };
     }
   }
-  // Fallback: Kayak price filter min is reliable even if page-1 parsing misses.
+
   const filterMin = payload?.filterData?.price?.leftRange;
+  const filterCur = String(
+    payload?.filterData?.price?.averagePrice?.currency || currency
+  ).toUpperCase();
   if (!best && Number.isFinite(filterMin) && filterMin > 0) {
     best = {
-      source: "kayak-live",
-      market: "tw",
-      currency: "TWD",
+      source,
+      market,
+      currency: filterCur,
       departDate: date,
       price: filterMin,
       transfers: 1,
       airline: null,
       flightNumber: null,
       expiresAt: null,
-      gate: "kayak",
+      gate: source,
     };
   }
   return best;
 }
 
-async function searchKayakDate(page, { origin, destination, date }) {
+async function pollSearch(page, url, parseArgs, waitMs = 28000) {
   let latest = null;
   const onResponse = async (res) => {
     if (!res.url().includes("/i/api/search/dynamic/flights/poll")) return;
@@ -139,17 +163,75 @@ async function searchKayakDate(page, { origin, destination, date }) {
   };
   page.on("response", onResponse);
   try {
-    const url = `https://www.tw.kayak.com/flights/${origin}-${destination}/${date}?sort=price_a`;
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
-    const deadline = Date.now() + 22000;
+    const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       if (latest?.status === "complete") break;
-      await sleep(500);
+      await sleep(400);
     }
-    return parseKayakPoll(latest, { origin, destination, date });
+    const offer = parsePollBest(latest, parseArgs);
+    if (offer) return offer;
+    const diag = await pageDiagnostics(page);
+    const err = new Error(`no fare parsed (${diag})`);
+    err.pollStatus = latest?.status || null;
+    throw err;
   } finally {
     page.off("response", onResponse);
   }
+}
+
+async function searchKayakDate(page, { origin, destination, date }) {
+  const url = `https://www.tw.kayak.com/flights/${origin}-${destination}/${date}?sort=price_a`;
+  return pollSearch(page, url, {
+    origin,
+    destination,
+    date,
+    source: "kayak-live",
+    market: "tw",
+    currency: "TWD",
+  });
+}
+
+async function searchMomondoDate(page, { origin, destination, date }) {
+  const url = `https://www.momondo.com/flight-search/${origin}-${destination}/${date}?sort=price_a`;
+  return pollSearch(page, url, {
+    origin,
+    destination,
+    date,
+    source: "momondo-live",
+    market: "us",
+    currency: "USD",
+  });
+}
+
+async function searchSkyscannerDate(page, { origin, destination, date }) {
+  const yymmdd = date.replaceAll("-", "").slice(2);
+  const url = `https://www.skyscanner.com.tw/transport/flights/${origin.toLowerCase()}/${destination.toLowerCase()}/${yymmdd}/?adultsv2=1&cabinclass=economy&rtn=0`;
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await sleep(4000);
+  const href = page.url();
+  const title = await page.title();
+  const text = await page.evaluate(() => document.body?.innerText || "");
+  if (/captcha|robot|機器人|Are you a person/i.test(`${href} ${title} ${text}`)) {
+    throw new Error("Skyscanner blocked by captcha");
+  }
+  const prices = [...text.matchAll(/(?:NT\$|TWD|\$)\s*([0-9,]+)/g)].map((m) =>
+    Number(m[1].replaceAll(",", ""))
+  );
+  const plausible = prices.filter((n) => n >= 3000 && n <= 200000);
+  if (!plausible.length) return null;
+  return {
+    source: "skyscanner-live",
+    market: "tw",
+    currency: "TWD",
+    departDate: date,
+    price: Math.min(...plausible),
+    transfers: 1,
+    airline: null,
+    flightNumber: null,
+    expiresAt: null,
+    gate: "skyscanner",
+  };
 }
 
 async function searchGoogleDate(page, { origin, destination, date }) {
@@ -163,7 +245,8 @@ async function searchGoogleDate(page, { origin, destination, date }) {
   await page.goto(`${url}&gl=TW`, { waitUntil: "domcontentloaded", timeout: 45000 });
   await sleep(3500);
   const href = page.url();
-  if (/\/sorry\//.test(href) || /unusual traffic|異常流量|不是機器人/i.test(await page.title())) {
+  const title = await page.title();
+  if (/\/sorry\//.test(href) || /unusual traffic|異常流量|不是機器人/i.test(title)) {
     throw new Error("Google Flights blocked by anti-bot check");
   }
   const extracted = await page.evaluate(() => {
@@ -196,78 +279,110 @@ async function searchGoogleDate(page, { origin, destination, date }) {
   };
 }
 
+async function scanDates(page, dayList, searchFn, market) {
+  const offers = [];
+  const errors = [];
+  if (!dayList.length) return { offers, errors };
+
+  // Probe one date first so a blocked source does not burn the whole window.
+  try {
+    const probe = await searchFn(page, dayList[0]);
+    if (!probe) {
+      errors.push({ market, message: `${dayList[0]}: no fare parsed` });
+      return { offers, errors };
+    }
+    offers.push(probe);
+  } catch (err) {
+    errors.push({ market, message: `${dayList[0]}: ${String(err.message || err)}` });
+    return { offers, errors };
+  }
+
+  for (const date of dayList.slice(1)) {
+    try {
+      const offer = await searchFn(page, date);
+      if (offer) offers.push(offer);
+      else errors.push({ market, message: `${date}: no fare parsed` });
+    } catch (err) {
+      errors.push({ market, message: `${date}: ${String(err.message || err)}` });
+    }
+  }
+  return { offers, errors };
+}
+
 /**
  * @returns {Promise<{offers: object[], errors: object[], source: string|null}>}
  */
 export async function searchLiveFallback(route, dateRange, { dates } = {}) {
   const origin = route.origin;
   const destination = route.destination;
-  const dayList = dates?.length ? [...new Set(dates)].sort() : eachDate(dateRange.start, dateRange.end);
-  const offers = [];
+  const dayList = dates?.length
+    ? [...new Set(dates)].sort()
+    : eachDate(dateRange.start, dateRange.end);
   const errors = [];
-  let source = null;
 
   const browser = await launchBrowser();
   try {
     const page = await newPage(browser);
 
-    // Probe Google once; this environment is often blocked, GitHub runners may work.
-    let googleOk = false;
     try {
-      const probe = await searchGoogleDate(page, {
-        origin,
-        destination,
-        date: dayList[0],
-      });
-      if (probe) {
-        googleOk = true;
-        source = "google-live";
-        offers.push(probe);
+      const google = await scanDates(
+        page,
+        dayList,
+        (p, date) => searchGoogleDate(p, { origin, destination, date }),
+        "google-live"
+      );
+      errors.push(...google.errors);
+      if (google.offers.length) {
+        return { offers: google.offers, errors, source: "google-live" };
       }
     } catch (err) {
       errors.push({ market: "google-live", message: String(err.message || err) });
     }
 
-    if (googleOk) {
-      for (const date of dayList.slice(1)) {
-        try {
-          const offer = await searchGoogleDate(page, { origin, destination, date });
-          if (offer) offers.push(offer);
-        } catch (err) {
-          errors.push({
-            market: "google-live",
-            message: `${date}: ${String(err.message || err)}`,
-          });
-          googleOk = false;
-          offers.length = 0;
-          break;
-        }
-      }
+    const kayak = await scanDates(
+      page,
+      dayList,
+      (p, date) => searchKayakDate(p, { origin, destination, date }),
+      "kayak-live"
+    );
+    errors.push(...kayak.errors);
+    if (kayak.offers.length) {
+      return { offers: kayak.offers, errors, source: "kayak-live" };
     }
 
-    if (!googleOk || !offers.length) {
-      source = "kayak-live";
-      for (const date of dayList) {
-        try {
-          const offer = await searchKayakDate(page, { origin, destination, date });
-          if (offer) offers.push(offer);
-          else {
-            errors.push({
-              market: "kayak-live",
-              message: `${date}: no fare parsed`,
-            });
-          }
-        } catch (err) {
-          errors.push({
-            market: "kayak-live",
-            message: `${date}: ${String(err.message || err)}`,
-          });
-        }
-      }
+    const momondo = await scanDates(
+      page,
+      dayList,
+      (p, date) => searchMomondoDate(p, { origin, destination, date }),
+      "momondo-live"
+    );
+    errors.push(...momondo.errors);
+    if (momondo.offers.length) {
+      return { offers: momondo.offers, errors, source: "momondo-live" };
     }
+
+    try {
+      const sky = await searchSkyscannerDate(page, {
+        origin,
+        destination,
+        date: dayList[0],
+      });
+      if (sky) {
+        return { offers: [sky], errors, source: "skyscanner-live" };
+      }
+      errors.push({
+        market: "skyscanner-live",
+        message: "Skyscanner returned no parseable fare",
+      });
+    } catch (err) {
+      errors.push({
+        market: "skyscanner-live",
+        message: String(err.message || err),
+      });
+    }
+
+    return { offers: [], errors, source: null };
   } finally {
     await browser.close().catch(() => {});
   }
-
-  return { offers, errors, source };
 }
